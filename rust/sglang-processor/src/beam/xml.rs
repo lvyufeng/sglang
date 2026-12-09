@@ -260,7 +260,7 @@ pub(crate) fn find_beam_tool_closer(
     None
 }
 
-pub(crate) fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
+pub fn beam_json_param_keys(tools: &[Value]) -> HashMap<String, HashSet<String>> {
     let mut out = HashMap::new();
     for tool in tools {
         let func = tool.get("function").unwrap_or(tool);

@@ -6,34 +6,28 @@ mod grammar;
 mod settle;
 mod xml;
 
+pub use grammar::validate_beam_response_template;
 #[cfg(feature = "openai")]
-pub(crate) use grammar::{
-    REASONING_IN_GRAMMAR_KEY, beam_json_answer_structural_tag, beam_tool_choice_structural_tag_opt,
-    beam_turn_structural_tag,
+pub use grammar::{
+    BeamGrammarInput, BeamGrammarPlan, BeamToolChoice, REASONING_IN_GRAMMAR_KEY, plan_beam_grammar,
 };
-pub use settle::BeamGrammarStart;
+pub use settle::{BeamGrammarStart, BeamStopSettlementConfig, settle_beam_stop};
 pub(crate) use settle::{
     BeamPrefixState, beam_assistant_tail, beam_prefix_region_state_with_keys,
     prepend_beam_continuation_opener,
 };
-#[cfg(feature = "openai")]
-pub(crate) use settle::{
-    BeamStopSettlementConfig, beam_answer_rest_structural_tag_for_prefix, beam_starts_message,
-    settle_beam_stop,
-};
+pub use xml::beam_json_param_keys;
 pub(crate) use xml::{
-    beam_json_param_keys, closer_prefix_at_eof, coerce_xml_value, find_beam_tool_closer,
-    find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
-    parse_xml_parameters_with_json_keys, partial_tool_opener_len, resolve_property_schema,
-    schema_types,
+    closer_prefix_at_eof, coerce_xml_value, find_beam_tool_closer, find_earliest_literal,
+    find_tool_opener, longest_literal_prefix_hold, parse_xml_parameters_with_json_keys,
+    partial_tool_opener_len, resolve_property_schema, schema_types,
 };
 
 pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 
 #[cfg(feature = "openai")]
 pub const BEAM_MESSAGE_START_SUFFIX: &str = START_ANCHOR;
-#[cfg(any(feature = "openai", feature = "tokenizer"))]
-pub(crate) const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
+pub const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &[
     "<|end|><|start|>assistant",
@@ -41,7 +35,6 @@ pub(crate) const THINK_CLOSES: &[&str] = &[
     "<|return|>",
     "<|call|>",
 ];
-#[cfg(feature = "openai")]
 pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];

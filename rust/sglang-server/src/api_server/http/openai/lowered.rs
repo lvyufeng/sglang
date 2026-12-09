@@ -164,12 +164,17 @@ impl OpenAiChat {
             prompt,
             continuation,
             ids: None,
+            add_special_tokens: false,
         };
         let ids = rendered.encode(&*self.tokenizer).ok()?;
         Some((
             ids.into_iter().map(|id| id as u32).collect(),
             Some(full_prompt),
         ))
+    }
+
+    pub(super) fn token_id(&self, token: &str) -> Option<i64> {
+        self.pieces.token_id(token).map(i64::from)
     }
 }
 

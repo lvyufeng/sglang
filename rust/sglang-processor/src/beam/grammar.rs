@@ -2,18 +2,18 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-#[cfg(feature = "openai")]
 use super::{
-    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN,
-    xml::{TOOL_OPEN_PREFIX, TOOL_OPEN_SUFFIX},
-};
-use super::{
-    TOOL_CLOSES,
+    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_END, THINK_OPEN, TOOL_CLOSES,
     xml::{
         ANNOTATION_KEYS, MAX_SCHEMA_DEPTH, OBJECT_KEYS, PARAM_CLOSE, PARAM_FOLLOW,
         PARAM_OPEN_PREFIX, PARAM_OPEN_SUFFIX, STRING_REGEX_KEYS, TEXT_ALLOWED_KEYS,
-        parse_xml_parameters_with_json_keys, resolve_schema_rec, schema_types,
+        TOOL_OPEN_PREFIX, parse_xml_parameters_with_json_keys, resolve_schema_rec, schema_types,
     },
+};
+#[cfg(feature = "openai")]
+use super::{
+    settle::{BeamGrammarStart, beam_answer_rest_structural_tag_for_prefix, beam_starts_message},
+    xml::TOOL_OPEN_SUFFIX,
 };
 #[cfg(feature = "openai")]
 use crate::ProcessorError;
@@ -172,16 +172,125 @@ fn string_format_regex(format: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_regex_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<char> {
+    let mut val = 0u32;
+    for _ in 0..digits {
+        let d = chars.next()?.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    char::from_u32(val)
+}
+
+fn decode_regex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<Result<char, char>> {
+    let esc = chars.next()?;
+    match esc {
+        'n' => Some(Ok('\n')),
+        'r' => Some(Ok('\r')),
+        't' => Some(Ok('\t')),
+        'f' => Some(Ok('\x0c')),
+        'v' => Some(Ok('\x0b')),
+        'a' => Some(Ok('\x07')),
+        'b' => Some(Ok('\x08')),
+        'x' => parse_regex_hex_escape(chars, 2).map(Ok),
+        'u' => parse_regex_hex_escape(chars, 4).map(Ok),
+        'U' => parse_regex_hex_escape(chars, 8).map(Ok),
+        's' | 'S' | 'd' | 'D' | 'w' | 'W' => Some(Err(esc)),
+        other => Some(Ok(other)),
+    }
+}
+
 fn regex_may_write_beam_exclude(pattern: &str) -> bool {
-    pattern.contains('<')
-        || pattern.contains('\n')
-        || pattern.contains('.')
-        || pattern.contains("[^")
-        || pattern.contains("\\n")
-        || pattern.contains("\\s")
-        || pattern.contains("\\S")
-        || pattern.contains("\\D")
-        || pattern.contains("\\W")
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' | '\n' | '.' => return true,
+            '\\' => match decode_regex_escape(&mut chars) {
+                Some(Ok('<' | '\n')) => return true,
+                Some(Err('s' | 'S' | 'D' | 'W')) => return true,
+                Some(Ok(_) | Err(_)) => {}
+                None => return true,
+            },
+            '[' => {
+                let negated = chars.next_if_eq(&'^').is_some();
+                let mut has_lt = false;
+                let mut has_nl = false;
+                let mut first = true;
+                let mut prev: Option<char> = None;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !first {
+                        closed = true;
+                        break;
+                    }
+                    first = false;
+                    if c == '-' && prev.is_some() && chars.peek().is_some_and(|&next| next != ']') {
+                        let start = prev.take().unwrap();
+                        let end = match chars.next() {
+                            Some('\\') => match decode_regex_escape(&mut chars) {
+                                Some(Ok(e)) => e,
+                                _ => return true,
+                            },
+                            Some(e) => e,
+                            None => return true,
+                        };
+                        if (start..=end).contains(&'<') {
+                            has_lt = true;
+                        }
+                        if (start..=end).contains(&'\n') {
+                            has_nl = true;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '\\' => match decode_regex_escape(&mut chars) {
+                            Some(Ok(decoded)) => {
+                                has_lt |= decoded == '<';
+                                has_nl |= decoded == '\n';
+                                prev = Some(decoded);
+                            }
+                            Some(Err('s')) => {
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err('S')) => {
+                                has_lt = true;
+                                prev = None;
+                            }
+                            Some(Err('D' | 'W')) => {
+                                has_lt = true;
+                                has_nl = true;
+                                prev = None;
+                            }
+                            Some(Err(_)) => prev = None,
+                            None => return true,
+                        },
+                        other => {
+                            has_lt |= other == '<';
+                            has_nl |= other == '\n';
+                            prev = Some(other);
+                        }
+                    }
+                }
+                if !closed {
+                    return true;
+                }
+                if negated {
+                    if !(has_lt && has_nl) {
+                        return true;
+                    }
+                } else if has_lt || has_nl {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn strict_string_regex(map: &Map<String, Value>, types: &[String]) -> Option<Value> {
@@ -446,7 +555,7 @@ pub(super) fn strict_xml_arguments(parameters: &Value) -> Result<Option<Value>, 
 }
 
 #[cfg(feature = "openai")]
-pub(crate) const REASONING_IN_GRAMMAR_KEY: &str = "__sglang_reasoning_in_grammar";
+pub const REASONING_IN_GRAMMAR_KEY: &str = "__sglang_reasoning_in_grammar";
 
 #[cfg(feature = "openai")]
 fn escape_regex_literal(text: &str) -> String {
@@ -588,6 +697,237 @@ pub(crate) fn beam_turn_structural_tag(
 }
 
 #[cfg(feature = "openai")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeamToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+#[cfg(feature = "openai")]
+pub struct BeamGrammarInput<'a> {
+    pub is_beam_reasoning: bool,
+    pub is_beam_tools: bool,
+    pub thinking: bool,
+    pub prompt_prefix: &'a str,
+    pub tools: &'a [(&'a str, Option<&'a Value>, bool)],
+    pub tool_choice: &'a BeamToolChoice,
+    pub parallel_tool_calls: bool,
+    pub enable_turn_grammar: bool,
+    pub existing_json_schema: Option<&'a str>,
+    pub has_other_constraint: bool,
+}
+
+#[cfg(feature = "openai")]
+#[derive(Debug, Default)]
+pub struct BeamGrammarPlan {
+    pub structural_tag: Option<String>,
+    pub json_schema: Option<String>,
+    pub clear_json_schema: bool,
+    pub reasoning_in_grammar: bool,
+    pub clear_require_reasoning: bool,
+    pub tool_grammar: bool,
+    pub grammar_start: Option<BeamGrammarStart>,
+    pub constrained: bool,
+    pub json_call_array: bool,
+    pub skip_tool_extraction: bool,
+}
+
+#[cfg(feature = "openai")]
+pub(crate) fn beam_json_call_array_schema(
+    tools: &[(&str, Option<&Value>, bool)],
+    parallel_tool_calls: bool,
+) -> Result<String, ProcessorError> {
+    let schemas: Vec<Value> = tools
+        .iter()
+        .map(|(name, params, _)| {
+            let parameters = params
+                .filter(|p| !p.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            json!({
+                "properties": {
+                    "name": {"type": "string", "enum": [name]},
+                    "parameters": parameters,
+                },
+                "required": ["name", "parameters"],
+            })
+        })
+        .collect();
+    let items = if schemas.len() == 1 {
+        schemas.into_iter().next().expect("one schema")
+    } else {
+        json!({"type": "object", "anyOf": schemas})
+    };
+    let mut schema = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": items,
+    });
+    if !parallel_tool_calls {
+        schema["maxItems"] = json!(1);
+    }
+    for key in ["$defs", "definitions"] {
+        let mut merged = Map::new();
+        for (_, params, _) in tools {
+            if let Some(defs) = params.and_then(|p| p.get(key)).and_then(Value::as_object) {
+                for (def_name, def_val) in defs {
+                    if let Some(existing) = merged.get(def_name) {
+                        if existing != def_val {
+                            return Err(ProcessorError::InvalidRequest(format!(
+                                "Tool definition '{def_name}' has multiple schemas, which is not supported."
+                            )));
+                        }
+                    } else {
+                        merged.insert(def_name.clone(), def_val.clone());
+                    }
+                }
+            }
+        }
+        if !merged.is_empty() {
+            schema[key] = Value::Object(merged);
+        }
+    }
+    Ok(python_json(&schema, true))
+}
+
+/// Plan Beam sampling constraints and parser state for both lowered and typed chat routes.
+#[cfg(feature = "openai")]
+pub fn plan_beam_grammar(input: &BeamGrammarInput<'_>) -> Result<BeamGrammarPlan, ProcessorError> {
+    let mut plan = BeamGrammarPlan::default();
+    let existing_json_schema = input.existing_json_schema.filter(|s| !s.is_empty());
+    let no_output_constraint = existing_json_schema.is_none() && !input.has_other_constraint;
+    let has_tools = !input.tools.is_empty() && *input.tool_choice != BeamToolChoice::None;
+    let explicit_non_parallel = input.is_beam_tools && has_tools && !input.parallel_tool_calls;
+    let explicit_strict_tools =
+        input.is_beam_tools && has_tools && input.tools.iter().any(|(_, _, strict)| *strict);
+    if (explicit_non_parallel || explicit_strict_tools) && input.has_other_constraint {
+        return Err(ProcessorError::InvalidRequest(
+            "tool_choice cannot be combined with regex, ebnf, or structural_tag".into(),
+        ));
+    }
+
+    let starts_message = beam_starts_message(input.prompt_prefix);
+    let is_forced_tool = input.is_beam_tools
+        && matches!(
+            input.tool_choice,
+            BeamToolChoice::Required | BeamToolChoice::Named(_)
+        );
+    let json_answer = !is_forced_tool && existing_json_schema.is_some();
+
+    if is_forced_tool {
+        if !no_output_constraint {
+            return Err(ProcessorError::InvalidRequest(
+                "tool_choice cannot be combined with response_format".into(),
+            ));
+        }
+        let (selected, xml_parallel): (Vec<_>, bool) = match input.tool_choice {
+            BeamToolChoice::Named(name) => (
+                input
+                    .tools
+                    .iter()
+                    .copied()
+                    .filter(|(tname, _, _)| *tname == name.as_str())
+                    .collect(),
+                false,
+            ),
+            _ => (input.tools.to_vec(), input.parallel_tool_calls),
+        };
+        if selected.is_empty() {
+            return Err(ProcessorError::InvalidRequest("invalid tool_choice".into()));
+        }
+        let include_thinking = input.thinking && input.is_beam_reasoning && starts_message;
+        if let Some(tag) =
+            beam_tool_choice_structural_tag_opt(&selected, xml_parallel, include_thinking)?
+        {
+            plan.structural_tag = Some(tag);
+            plan.tool_grammar = true;
+            plan.reasoning_in_grammar = include_thinking;
+        } else {
+            plan.json_schema = Some(beam_json_call_array_schema(
+                &selected,
+                input.parallel_tool_calls,
+            )?);
+            plan.json_call_array = true;
+            if input.is_beam_reasoning {
+                plan.grammar_start = Some(if input.thinking {
+                    BeamGrammarStart::AfterReasoning
+                } else {
+                    BeamGrammarStart::FromStart
+                });
+            }
+        }
+    } else if input.is_beam_reasoning
+        && input.thinking
+        && !input.has_other_constraint
+        && let Some(schema) = existing_json_schema
+    {
+        let beam_tools: &[(&str, Option<&Value>, bool)] = if has_tools && input.is_beam_tools {
+            input.tools
+        } else {
+            &[]
+        };
+        let mut from_start = starts_message;
+        let mut tag = beam_json_answer_structural_tag(
+            schema,
+            beam_tools,
+            input.parallel_tool_calls,
+            from_start,
+        )?;
+        if tag.is_none() && from_start {
+            from_start = false;
+            tag = beam_json_answer_structural_tag(
+                schema,
+                beam_tools,
+                input.parallel_tool_calls,
+                false,
+            )?;
+        }
+        if let Some(tag) = tag {
+            plan.grammar_start = Some(BeamGrammarStart::AtAnswer);
+            plan.clear_json_schema = true;
+            plan.structural_tag = Some(tag);
+            plan.reasoning_in_grammar = from_start;
+        } else {
+            plan.grammar_start = Some(BeamGrammarStart::AfterReasoning);
+        }
+    } else if input.is_beam_reasoning
+        && !input.thinking
+        && !input.has_other_constraint
+        && existing_json_schema.is_some()
+    {
+        plan.grammar_start = Some(BeamGrammarStart::FromStart);
+    } else if input.is_beam_tools
+        && no_output_constraint
+        && (explicit_non_parallel || explicit_strict_tools || input.enable_turn_grammar)
+    {
+        if let Some(rest_tag) = beam_answer_rest_structural_tag_for_prefix(input.prompt_prefix) {
+            plan.structural_tag = Some(rest_tag);
+            plan.tool_grammar = true;
+            plan.clear_require_reasoning = true;
+        } else {
+            let beam_tools: &[(&str, Option<&Value>, bool)] =
+                if has_tools { input.tools } else { &[] };
+            let include_thinking = input.thinking && input.is_beam_reasoning && starts_message;
+            plan.structural_tag = Some(beam_turn_structural_tag(
+                beam_tools,
+                input.parallel_tool_calls,
+                include_thinking,
+            )?);
+            plan.tool_grammar = true;
+            plan.reasoning_in_grammar = include_thinking;
+        }
+    }
+
+    plan.constrained = plan.tool_grammar || plan.grammar_start == Some(BeamGrammarStart::AtAnswer);
+    plan.skip_tool_extraction = input.is_beam_tools
+        && json_answer
+        && plan.grammar_start != Some(BeamGrammarStart::AtAnswer);
+    Ok(plan)
+}
+
+#[cfg(feature = "openai")]
 pub(crate) fn beam_json_answer_structural_tag(
     schema_json: &str,
     tools: &[(&str, Option<&Value>, bool)],
@@ -613,4 +953,131 @@ pub(crate) fn beam_json_answer_structural_tag(
         "format": st_sequence(elements),
     });
     Ok(Some(python_json(&tag, true)))
+}
+
+fn closes_match(value: Option<&Value>, allowed: &[&str], required: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let strings: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => return false,
+    };
+    !strings.is_empty()
+        && strings.iter().all(|s| allowed.contains(s))
+        && required.is_none_or(|req| strings.contains(&req))
+}
+
+/// Verify that any checkpoint-defined `response_template` in `tokenizer_config.json`
+/// uses Beam's Harmony delimiters. Returns `Err` when the checkpoint declares custom
+/// delimiters (e.g. `<think>` / `<answer>`) that the Rust Beam parser does not support.
+pub fn validate_beam_response_template(
+    tokenizer_path: &str,
+    revision: Option<&str>,
+) -> Result<(), String> {
+    let Some(path) =
+        crate::model_files::resolve_model_file(tokenizer_path, revision, "tokenizer_config.json")
+    else {
+        return Ok(());
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(());
+    };
+    let Some(template) = config.get("response_template").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(anchor) = template.get("start_anchor_pattern").and_then(Value::as_str)
+        && anchor != r"<\|start\|>assistant"
+    {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    let Some(fields) = template.get("fields").and_then(Value::as_object) else {
+        return Err(
+            "checkpoint response_template is missing fields required by the Rust Beam parser"
+                .into(),
+        );
+    };
+    let thinking_ok = fields
+        .get("thinking")
+        .and_then(Value::as_object)
+        .is_some_and(|t| {
+            t.get("open").and_then(Value::as_str) == Some(THINK_OPEN)
+                && closes_match(t.get("close"), THINK_CLOSES, Some(THINK_END))
+        });
+    let content_ok = fields
+        .get("content")
+        .and_then(Value::as_object)
+        .is_some_and(|c| {
+            c.get("open").and_then(Value::as_str) == Some(CONTENT_OPEN)
+                && closes_match(c.get("close"), CONTENT_CLOSES, None)
+        });
+    let tool_calls_ok = fields
+        .get("tool_calls")
+        .map(|tc| {
+            const BEAM_TAG_PATTERN: &str = concat!(
+                r#"<rfl:parameter name="(?P<key>[^"]+)">\n"#,
+                r#"(?P<value>.*?)\n"#,
+                r#"(?:</rfl:parameter>|(?=<rfl:parameter name="))"#,
+            );
+            tc.as_object().is_some_and(|tc| {
+                let open_ok = tc
+                    .get("open_pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| {
+                        p.contains(TOOL_OPEN_PREFIX)
+                            && p.contains(r"<\|channel\|>analysis <\|constrain\|>xml<\|message\|>")
+                    });
+                let close_ok = closes_match(tc.get("close"), TOOL_CLOSES, None);
+                let content_ok = tc.get("content").and_then(Value::as_str) == Some("xml-inline");
+                let args_ok = tc
+                    .get("content_args")
+                    .and_then(Value::as_object)
+                    .is_some_and(|a| {
+                        let tag_ok =
+                            a.get("tag_pattern").and_then(Value::as_str) == Some(BEAM_TAG_PATTERN);
+                        let vp_ok = a.get("value_parser").is_none_or(|vp| {
+                            vp.as_object().is_some_and(|vp| {
+                                vp.get("name").and_then(Value::as_str) == Some("text")
+                                    && vp
+                                        .get("args")
+                                        .and_then(|va| va.get("strip"))
+                                        .and_then(Value::as_bool)
+                                        != Some(true)
+                            })
+                        });
+                        tag_ok && vp_ok
+                    });
+                let transform_ok = tc.get("transform").is_none_or(|t| {
+                    t.get("type").and_then(Value::as_str) == Some("function")
+                        && t.pointer("/function/name").and_then(Value::as_str) == Some("{name}")
+                        && t.pointer("/function/arguments").and_then(Value::as_str)
+                            == Some("{content}")
+                });
+                open_ok && close_ok && content_ok && args_ok && transform_ok
+            })
+        })
+        .unwrap_or(true);
+    if !thinking_ok || !content_ok || !tool_calls_ok {
+        return Err(
+            "checkpoint response_template uses custom delimiters not supported by the Rust Beam parser"
+                .into(),
+        );
+    }
+    Ok(())
 }

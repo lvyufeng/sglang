@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::ToolDetector;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
+#[cfg(any(feature = "openai", test))]
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
     tool_detector_with_prefix(tool_parser, tools, false, "")
 }
@@ -26,6 +27,7 @@ pub(crate) fn tool_detector_with_prefix(
             constrained,
             prefix,
         )),
+        "__beam_json_array" => Box::new(beam::JsonArrayToolDetector::default()),
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.

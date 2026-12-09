@@ -175,6 +175,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        add_generation_prompt: None,
                     },
                 )
             }
@@ -222,6 +223,18 @@ impl ChatFormatter {
         self.render_request_with_generation_prompt(request, default_kwargs, None)
     }
 
+    /// Whether this formatter renders a Jinja chat template that honors
+    /// `add_generation_prompt`.
+    pub fn supports_add_generation_prompt(&self) -> bool {
+        !matches!(
+            self,
+            ChatFormatter::Legacy(_)
+                | ChatFormatter::DeepSeekV4(_)
+                | ChatFormatter::DeepSeekV41(_)
+                | ChatFormatter::KimiK3
+        )
+    }
+
     /// [`Self::render_request`], with an optional `add_generation_prompt`
     /// override for `/v1/tokenize`.
     pub fn render_request_with_generation_prompt(
@@ -230,6 +243,12 @@ impl ChatFormatter {
         default_kwargs: &HashMap<String, Value>,
         add_generation_prompt: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if add_generation_prompt.is_some() && !self.supports_add_generation_prompt() {
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
+        }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {
@@ -257,7 +276,7 @@ impl ChatFormatter {
                     .map_err(RenderError::Failed)
             }
             ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+                render_glm53(formatter, request, default_kwargs, add_generation_prompt).map(text)
             }
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -272,13 +291,21 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             ChatFormatter::Qwen38 {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(
+                formatter,
+                *content_parts,
+                request,
+                default_kwargs,
+                add_generation_prompt,
+            )
+            .map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -290,6 +317,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                add_generation_prompt,
             )
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
@@ -484,6 +512,7 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    add_generation_prompt: Option<bool>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -529,7 +558,8 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        self.request.should_add_generation_prompt()
+        self.add_generation_prompt
+            .unwrap_or_else(|| self.request.should_add_generation_prompt())
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

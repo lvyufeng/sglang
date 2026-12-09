@@ -73,7 +73,6 @@ impl BeamThinkDetector {
         detector
     }
 
-    #[cfg(feature = "openai")]
     pub(crate) fn answer_opened(&self) -> bool {
         (self.constrained || self.grammar_start == Some(BeamGrammarStart::AtAnswer))
             && self.answer_opened

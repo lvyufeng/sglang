@@ -47,15 +47,17 @@ pub(crate) fn render(
         return Err("Request-supplied chat_template is not allowed.".into());
     }
     let mut args = template_args(&request, defaults)?;
-    if !args.contains_key("reasoning_effort")
-        && let Some(effort) = request["thinking"].get("effort").filter(|v| !v.is_null())
-    {
-        args.insert("reasoning_effort".into(), effort.clone());
-    }
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let tools = template_tools(&request)?;
+    let mut tools = template_tools(&request)?;
+    if let Some(tools) = tools.as_mut() {
+        for tool in tools.iter_mut() {
+            if let Some(params) = tool.pointer_mut("/function/parameters") {
+                crate::schema_types::prepare_tool_schema(params);
+            }
+        }
+    }
     let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
@@ -109,7 +111,22 @@ fn split_beam_continuation(messages: &mut Vec<Value>, continuing: bool) -> Strin
 }
 
 fn template_message(mut message: Value) -> Result<Value, RenderError> {
-    if let Some(fields) = message.as_object_mut() {
+    let keep_tools = message["role"].as_str().is_some_and(|role| {
+        role.eq_ignore_ascii_case("root")
+            || role.eq_ignore_ascii_case("system")
+            || role.eq_ignore_ascii_case("developer")
+    });
+    if keep_tools {
+        if let Some(tools) = message.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools.iter_mut() {
+                if let Some(params) = tool.pointer_mut("/function/parameters") {
+                    crate::schema_types::prepare_tool_schema(params);
+                }
+            }
+        } else if let Some(fields) = message.as_object_mut() {
+            fields.remove("tools");
+        }
+    } else if let Some(fields) = message.as_object_mut() {
         fields.remove("tools");
     }
     let Some(parts) = message["content"].as_array() else {

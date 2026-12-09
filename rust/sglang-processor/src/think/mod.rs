@@ -13,7 +13,7 @@ pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 #[cfg(feature = "openai")]
 use crate::beam;
-use crate::beam::BeamGrammarStart;
+use crate::beam::{BeamGrammarStart, BeamStopSettlementConfig};
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
 
@@ -27,6 +27,8 @@ pub struct BeamReasoningOptions {
     /// Where a constrained JSON-schema grammar begins in a Beam response
     /// (`parser/response_template.py:GRAMMAR_*`).
     pub grammar_start: Option<BeamGrammarStart>,
+    /// Beam stop-token settlement config for constrained/grammar turns.
+    pub settlement: Option<Box<BeamStopSettlementConfig>>,
 }
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
@@ -132,7 +134,6 @@ impl ThinkDetector {
         }
     }
 
-    #[cfg(feature = "openai")]
     pub(crate) fn answer_opened(&self) -> bool {
         match self {
             Self::Beam(detector) => detector.answer_opened(),

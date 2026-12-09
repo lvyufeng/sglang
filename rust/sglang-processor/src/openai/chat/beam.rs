@@ -5,19 +5,12 @@ use serde_json::{Map, Value};
 use sglang_api_types::api::v1::SamplingParams;
 
 use super::{OpenAiSettings, OpenAiTokenizer, Unsupported};
+pub(super) use crate::beam::BeamToolChoice;
 use crate::beam::{
-    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarStart, BeamStopSettlementConfig,
-    CONTENT_OPEN, REASONING_IN_GRAMMAR_KEY, beam_answer_rest_structural_tag_for_prefix,
-    beam_json_answer_structural_tag, beam_json_param_keys, beam_starts_message,
-    beam_tool_choice_structural_tag_opt, beam_turn_structural_tag, settle_beam_stop,
+    BEAM_MESSAGE_START_SUFFIX, BEAM_TOOL_CLOSE_TOKEN, BeamGrammarInput, BeamGrammarStart,
+    BeamStopSettlementConfig, CONTENT_OPEN, REASONING_IN_GRAMMAR_KEY, beam_json_param_keys,
+    plan_beam_grammar, settle_beam_stop,
 };
-
-pub(super) enum BeamToolChoice {
-    Auto,
-    None,
-    Required,
-    Named(String),
-}
 
 pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice, Unsupported> {
     match choice {
@@ -39,47 +32,7 @@ pub(super) fn parse_tool_choice(choice: Option<&Value>) -> Result<BeamToolChoice
     }
 }
 
-pub(super) fn request_tools(
-    raw: &Map<String, Value>,
-    beam_choice: &BeamToolChoice,
-) -> Result<bool, Unsupported> {
-    if raw
-        .get("parallel_tool_calls")
-        .is_some_and(|p| !p.is_boolean())
-    {
-        return Err(Unsupported("tool_choice"));
-    }
-    let tools = match raw.get("tools") {
-        None | Some(Value::Null) => {
-            validate_tool_choice(beam_choice, None)?;
-            return Ok(false);
-        }
-        Some(Value::Array(tools)) => tools,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    let mut names = Vec::with_capacity(tools.len());
-    for tool in tools {
-        let function = &tool["function"];
-        let well_formed = tool.get("type").is_none_or(Value::is_string)
-            && tool.get("defer_loading").is_none_or(Value::is_null)
-            && function.get("defer_loading").is_none_or(Value::is_null)
-            && function
-                .get("strict")
-                .is_none_or(|s| s.is_boolean() || s.is_null())
-            && function
-                .get("description")
-                .is_none_or(|d| d.is_string() || d.is_null())
-            && (function["parameters"].is_null() || function["parameters"].is_object());
-        let (true, Some(name)) = (well_formed, function["name"].as_str()) else {
-            return Err(Unsupported("tool_definition"));
-        };
-        names.push(name.to_owned());
-    }
-    validate_tool_choice(beam_choice, Some(&names))?;
-    Ok(!tools.is_empty() && !matches!(beam_choice, BeamToolChoice::None))
-}
-
-fn validate_tool_choice(
+pub(super) fn validate_tool_choice(
     choice: &BeamToolChoice,
     tool_names: Option<&[String]>,
 ) -> Result<(), Unsupported> {
@@ -115,6 +68,8 @@ pub(super) struct BeamLowerContext<'a> {
 pub(super) struct BeamLowering {
     pub(super) clear_require_reasoning: bool,
     pub(super) constrained: bool,
+    pub(super) skip_tool_extraction: bool,
+    pub(super) json_call_array: bool,
     pub(super) json_keys: HashMap<String, HashSet<String>>,
     pub(super) grammar_start: Option<BeamGrammarStart>,
     pub(super) prompt_prefix: String,
@@ -164,6 +119,19 @@ impl BeamStreamState {
         tool_defs: &[Value],
     ) {
         if !self.settlement.active() {
+            return;
+        }
+        if !self.settlement.needs_full_output() {
+            if finish_type.is_some() {
+                settle_beam_stop(
+                    &self.settlement,
+                    delta,
+                    "",
+                    finish_type,
+                    matched_stop.as_i64(),
+                    tool_defs,
+                );
+            }
             return;
         }
         let full_raw = {
@@ -227,153 +195,51 @@ pub(super) fn lower(
             Some(prev) if !prev.is_empty() => format!("{BEAM_MESSAGE_START_SUFFIX}{prev}"),
             _ => BEAM_MESSAGE_START_SUFFIX.to_owned(),
         });
-    let starts_message = beam_starts_message(&prompt_prefix);
-    let mut grammar_start: Option<BeamGrammarStart> = None;
-    let mut tool_grammar = false;
-    let mut clear_require_reasoning = false;
-
-    let extract_tools = || -> Vec<(&str, Option<&Value>, bool)> {
-        ctx.tool_definitions
-            .filter(|_| ctx.has_tools && ctx.tool_call_parser == Some("beam"))
-            .map(|defs| {
-                defs.iter()
-                    .filter_map(|def| {
-                        let func = def.get("function")?;
-                        let name = func.get("name")?.as_str()?;
-                        let params = func.get("parameters").filter(|v| !v.is_null());
-                        let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
-                        Some((name, params, strict))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let no_output_constraint = [
-        &sampling.regex,
-        &sampling.ebnf,
-        &sampling.json_schema,
-        &sampling.structural_tag,
-    ]
-    .iter()
-    .all(|value| value.as_deref().is_none_or(str::is_empty));
-    let explicit_non_parallel =
-        ctx.tool_call_parser == Some("beam") && ctx.has_tools && !ctx.parallel_tool_calls;
-    if explicit_non_parallel
-        && [
-            !sampling.regex.as_deref().is_none_or(str::is_empty),
-            !sampling.ebnf.as_deref().is_none_or(str::is_empty),
-            !sampling.structural_tag.as_deref().is_none_or(str::is_empty),
-        ]
-        .into_iter()
-        .any(|set| set)
-    {
-        return Err(Unsupported("tool_choice"));
+    let beam_tools: Vec<(&str, Option<&Value>, bool)> = ctx
+        .tool_definitions
+        .filter(|_| ctx.has_tools && ctx.tool_call_parser == Some("beam"))
+        .map(|defs| {
+            defs.iter()
+                .filter_map(|def| {
+                    let func = def.get("function")?;
+                    let name = func.get("name")?.as_str()?;
+                    let params = func.get("parameters").filter(|v| !v.is_null());
+                    let strict = func.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                    Some((name, params, strict))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_other_constraint = [&sampling.regex, &sampling.ebnf, &sampling.structural_tag]
+        .iter()
+        .any(|v| v.as_deref().is_some_and(|s| !s.is_empty()));
+    let plan = plan_beam_grammar(&BeamGrammarInput {
+        is_beam_reasoning: ctx.reasoning_parser == Some("beam"),
+        is_beam_tools: ctx.tool_call_parser == Some("beam"),
+        thinking: ctx.thinking,
+        prompt_prefix: &prompt_prefix,
+        tools: &beam_tools,
+        tool_choice: ctx.tool_choice,
+        parallel_tool_calls: ctx.parallel_tool_calls,
+        enable_turn_grammar: ctx.settings.grammar_backend.as_deref() == Some("xgrammar")
+            && ctx.settings.enable_response_template_turn_grammar != Some(false),
+        existing_json_schema: sampling.json_schema.as_deref(),
+        has_other_constraint,
+    })
+    .map_err(|_| Unsupported("invalid_request"))?;
+    if plan.clear_json_schema {
+        sampling.json_schema = None;
     }
-
-    let is_forced_tool = ctx.tool_call_parser == Some("beam")
-        && matches!(
-            ctx.tool_choice,
-            BeamToolChoice::Required | BeamToolChoice::Named(_)
-        );
-    if is_forced_tool {
-        if !no_output_constraint {
-            return Err(Unsupported("tool_choice"));
-        }
-        let all_tools = extract_tools();
-        let (selected, parallel): (Vec<_>, bool) = match ctx.tool_choice {
-            BeamToolChoice::Named(name) => (
-                all_tools
-                    .into_iter()
-                    .filter(|(tname, _, _)| *tname == name.as_str())
-                    .collect(),
-                false,
-            ),
-            _ => (all_tools, ctx.parallel_tool_calls),
-        };
-        if selected.is_empty() {
-            return Err(Unsupported("tool_choice"));
-        }
-        let include_thinking =
-            ctx.thinking && ctx.reasoning_parser == Some("beam") && starts_message;
-        let tag = beam_tool_choice_structural_tag_opt(&selected, parallel, include_thinking)
-            .map_err(|_| Unsupported("invalid_request"))?
-            .ok_or(Unsupported("tool_choice"))?;
+    if let Some(schema) = plan.json_schema {
+        sampling.json_schema = Some(schema);
+    }
+    if let Some(tag) = plan.structural_tag {
         sampling.structural_tag = Some(tag);
-        tool_grammar = true;
-        if include_thinking {
-            set_reasoning_in_grammar(sampling);
-        }
-    } else if ctx.reasoning_parser == Some("beam")
-        && ctx.thinking
-        && sampling.structural_tag.is_none()
-        && let Some(schema) = sampling.json_schema.as_deref().filter(|s| !s.is_empty())
-    {
-        let beam_tools = extract_tools();
-        let mut from_start = starts_message;
-        let mut tag = beam_json_answer_structural_tag(
-            schema,
-            &beam_tools,
-            ctx.parallel_tool_calls,
-            from_start,
-        )
-        .map_err(|_| Unsupported("invalid_request"))?;
-        if tag.is_none() && from_start {
-            from_start = false;
-            tag = beam_json_answer_structural_tag(
-                schema,
-                &beam_tools,
-                ctx.parallel_tool_calls,
-                false,
-            )
-            .map_err(|_| Unsupported("invalid_request"))?;
-        }
-        if let Some(tag) = tag {
-            grammar_start = Some(BeamGrammarStart::AtAnswer);
-            sampling.json_schema = None;
-            sampling.structural_tag = Some(tag);
-            if from_start {
-                set_reasoning_in_grammar(sampling);
-            }
-        } else {
-            grammar_start = Some(BeamGrammarStart::AfterReasoning);
-        }
-    } else if ctx.reasoning_parser == Some("beam")
-        && !ctx.thinking
-        && sampling.structural_tag.is_none()
-        && sampling
-            .json_schema
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-    {
-        grammar_start = Some(BeamGrammarStart::FromStart);
-    } else if ctx.tool_call_parser == Some("beam")
-        && no_output_constraint
-        && (explicit_non_parallel
-            || (ctx.settings.grammar_backend.as_deref() == Some("xgrammar")
-                && ctx.settings.enable_response_template_turn_grammar != Some(false)))
-    {
-        if let Some(rest_tag) = beam_answer_rest_structural_tag_for_prefix(&prompt_prefix) {
-            sampling.structural_tag = Some(rest_tag);
-            tool_grammar = true;
-            clear_require_reasoning = true;
-        } else {
-            let beam_tools = extract_tools();
-            let include_thinking =
-                ctx.thinking && ctx.reasoning_parser == Some("beam") && starts_message;
-            let tag =
-                beam_turn_structural_tag(&beam_tools, ctx.parallel_tool_calls, include_thinking)
-                    .map_err(|_| Unsupported("invalid_request"))?;
-            sampling.structural_tag = Some(tag);
-            tool_grammar = true;
-            if include_thinking {
-                set_reasoning_in_grammar(sampling);
-            }
-        }
     }
-
-    let constrained = tool_grammar || grammar_start == Some(BeamGrammarStart::AtAnswer);
-    let json_keys = if constrained {
+    if plan.reasoning_in_grammar {
+        set_reasoning_in_grammar(sampling);
+    }
+    let json_keys = if plan.constrained {
         ctx.tool_parsing
             .map(|(_, defs)| beam_json_param_keys(defs))
             .unwrap_or_default()
@@ -388,18 +254,20 @@ pub(super) fn lower(
         })
         .flatten();
     let settlement = BeamStopSettlementConfig {
-        tool_grammar,
-        grammar_start,
+        tool_grammar: plan.tool_grammar,
+        grammar_start: plan.grammar_start,
         no_stop_trim: ctx.no_stop_trim,
         call_token_id,
         caller_stop_token_ids: ctx.caller_stop_token_ids,
         prompt_prefix: prompt_prefix.clone(),
     };
     Ok(BeamLowering {
-        clear_require_reasoning,
-        constrained,
+        clear_require_reasoning: plan.clear_require_reasoning,
+        constrained: plan.constrained,
+        skip_tool_extraction: plan.skip_tool_extraction,
+        json_call_array: plan.json_call_array,
         json_keys,
-        grammar_start,
+        grammar_start: plan.grammar_start,
         prompt_prefix,
         stream_state: BeamStreamState {
             settlement,
